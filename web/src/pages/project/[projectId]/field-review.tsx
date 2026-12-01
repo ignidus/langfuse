@@ -3,6 +3,8 @@ import Page from "@/src/components/layouts/page";
 import { api } from "@/src/utils/api";
 import { FieldReviewTable } from "@/src/components/table/use-cases/field-review";
 import { AiSummaryReview } from "@/src/components/table/use-cases/ai-summary-review";
+import { Clock, Coins } from "lucide-react";
+import { usdFormatter } from "@/src/utils/numbers";
 
 export default function FieldReviewPage() {
   const router = useRouter();
@@ -27,7 +29,7 @@ export default function FieldReviewPage() {
         }}
       >
         <div className="flex h-full items-center justify-center rounded-lg border border-dashed">
-          <p className="text-sm text-muted-foreground">
+          <p className="text-muted-foreground text-sm">
             Please select a trace to review field-level results.
           </p>
         </div>
@@ -59,32 +61,61 @@ export default function FieldReviewPage() {
         </section>
 
         <section aria-labelledby="decision-quality-heading">
-          <h2 id="decision-quality-heading" className="mb-3 text-lg font-semibold">
+          <h2
+            id="decision-quality-heading"
+            className="mb-3 text-lg font-semibold"
+          >
             Decision Quality
           </h2>
-          <div className="space-y-2 rounded-lg border p-4">
+          <div className="bg-card space-y-4 rounded-lg border p-6">
             {decisionQuality.isLoading ? (
-              <p className="text-sm text-muted-foreground">
+              <p className="text-muted-foreground text-sm">
                 Loading decision quality…
               </p>
             ) : decisionQuality.isError ? (
-              <p className="text-sm text-destructive">
+              <p className="text-destructive text-sm">
                 Could not load the decision quality score.
               </p>
             ) : decisionQuality.data ? (
               <>
-                <p className="text-sm font-medium">
+                <p className="text-sm font-bold">
                   {decisionQuality.data.verdict?.replace(/_/g, " ") ??
                     "Verdict unavailable"}
                 </p>
-                <p className="whitespace-pre-wrap break-words text-sm leading-6 text-muted-foreground">
-                  {decisionQuality.data.reasoning?.trim()
+                <p className="text-muted-foreground text-xs">
+                  Evaluated{" "}
+                  {new Date(decisionQuality.data.timestamp).toLocaleString()}
+                </p>
+                {(decisionQuality.data.durationMs != null ||
+                  decisionQuality.data.estimatedCostUsd != null) && (
+                  <div className="flex flex-wrap gap-4">
+                    {decisionQuality.data.durationMs != null && (
+                      <div className="text-muted-foreground flex items-center gap-2 text-sm">
+                        <Clock className="h-4 w-4" aria-hidden="true" />
+                        <span className="font-mono">
+                          {(decisionQuality.data.durationMs / 1000).toFixed(2)}s
+                        </span>
+                      </div>
+                    )}
+                    {decisionQuality.data.estimatedCostUsd != null && (
+                      <div className="text-muted-foreground flex items-center gap-2 text-sm">
+                        <Coins className="h-4 w-4" aria-hidden="true" />
+                        <span className="font-mono">
+                          {usdFormatter(decisionQuality.data.estimatedCostUsd)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+                <p className="text-sm leading-7 break-words whitespace-pre-wrap">
+                  {decisionQuality.data.reasoning?.trim() &&
+                  decisionQuality.data.reasoning.trim() !== "placeholder"
                     ? decisionQuality.data.reasoning
-                    : "Reasoning was not recorded for this evaluation."}
+                    : "Reasoning was not saved for this evaluation"}
                 </p>
               </>
             ) : (
-              <p className="text-sm text-muted-foreground">Not evaluated</p>
+              <p className="text-muted-foreground text-sm">Not evaluated</p>
             )}
           </div>
         </section>

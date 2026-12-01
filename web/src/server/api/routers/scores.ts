@@ -63,8 +63,9 @@ import {
   deleteScores,
   getTracesIdentifierForSession,
   validateConfigAgainstBody,
-  getTracesTableMetrics,
 } from "@langfuse/shared/src/server";
+import { getEvaluationExecutionMetrics } from "@/src/features/scores/server/evaluationExecutionMetrics";
+import { getEvaluationExecutionReasoning } from "@/src/features/scores/server/evaluationExecutionReasoning";
 import { v4 } from "uuid";
 import { throwIfNoEntitlement } from "@/src/features/entitlements/server/hasEntitlement";
 import { createBatchActionJob } from "@/src/features/table/server/createBatchActionJob";
@@ -1257,14 +1258,21 @@ export const scoresRouter = createTRPCRouter({
         scoreName: "AH Decision Quality – Risk Flags, Eligibility & Pricing",
       });
 
-      return score
-        ? {
-            scoreId: score.id,
-            verdict: score.stringValue,
-            reasoning: score.comment,
-            timestamp: String(score.timestamp),
-          }
-        : null;
+      if (!score) return null;
+
+      const reasoning = await getEvaluationExecutionReasoning(score);
+      const metrics = await getEvaluationExecutionMetrics({
+        projectId: input.projectId,
+        executionTraceId: score.executionTraceId,
+      });
+
+      return {
+        scoreId: score.id,
+        verdict: score.stringValue,
+        reasoning,
+        timestamp: String(score.timestamp),
+        ...metrics,
+      };
     }),
   fieldReview: protectedProjectProcedure
     .input(
@@ -1403,47 +1411,17 @@ export const scoresRouter = createTRPCRouter({
         return null;
       }
 
-      // Fetch execution trace metrics if executionTraceId exists
-      let durationMs: number | null = null;
-      let estimatedCostUsd: number | null = null;
-
-      if (latestScore.executionTraceId) {
-        try {
-          const executionTraces = await getTracesTableMetrics({
-            projectId: input.projectId,
-            filter: [
-              {
-                type: "stringOptions",
-                operator: "any of",
-                column: "ID",
-                value: [latestScore.executionTraceId],
-              },
-            ],
-            orderBy: { column: "timestamp", order: "DESC" },
-          });
-
-          const executionTrace = executionTraces[0];
-          if (executionTrace) {
-            durationMs = executionTrace.latency ?? null;
-            estimatedCostUsd =
-              executionTrace.calculatedTotalCost?.toNumber() ?? null;
-          }
-        } catch (error) {
-          logger.warn(
-            `Failed to fetch execution trace ${latestScore.executionTraceId}`,
-            error,
-          );
-          // Continue without execution metrics
-        }
-      }
+      const metrics = await getEvaluationExecutionMetrics({
+        projectId: input.projectId,
+        executionTraceId: latestScore.executionTraceId,
+      });
 
       return {
         scoreId: latestScore.id,
         score: latestScore.value,
         reasoning: latestScore.comment ?? null,
         timestamp: String(latestScore.timestamp),
-        durationMs,
-        estimatedCostUsd,
+        ...metrics,
       };
     }),
 });
