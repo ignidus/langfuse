@@ -1260,7 +1260,7 @@ export const scoresRouter = createTRPCRouter({
 
       if (!score) return null;
 
-      const reasoning = await getEvaluationExecutionReasoning(score);
+      const reasoningResult = await getEvaluationExecutionReasoning(score);
       const metrics = await getEvaluationExecutionMetrics({
         projectId: input.projectId,
         executionTraceId: score.executionTraceId,
@@ -1269,7 +1269,7 @@ export const scoresRouter = createTRPCRouter({
       return {
         scoreId: score.id,
         verdict: score.stringValue,
-        reasoning,
+        ...reasoningResult,
         timestamp: String(score.timestamp),
         ...metrics,
       };
