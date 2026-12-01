@@ -34,13 +34,61 @@ const execution = {
 beforeEach(() => vi.resetAllMocks());
 
 describe("Decision Quality linked execution reasoning", () => {
+  it("recovers a legacy execution if events storage is unavailable", async () => {
+    eventsTrace.mockRejectedValue(new Error("events unavailable"));
+    legacyTrace.mockResolvedValue({
+      ...execution,
+      output: JSON.stringify({ scoreExplanation: fullReasoning }),
+    });
+    expect(await getEvaluationExecutionReasoning(score)).toEqual({
+      reasoning: fullReasoning,
+      reasoningStatus: "available",
+    });
+    expect(legacyTrace).toHaveBeenCalledWith({
+      projectId: score.projectId,
+      traceId: score.executionTraceId,
+      renderingProps: { truncated: false, shouldJsonParse: true },
+    });
+  });
+
+  it.each([
+    { output: null, status: "missing_output" },
+    { output: "not json", status: "unsupported_output" },
+    { output: { unexpected: "value" }, status: "unsupported_output" },
+    {
+      output: { scoreExplanation: { text: "not a string" } },
+      status: "unsupported_output",
+    },
+  ])(
+    "distinguishes $status from other recovery failures",
+    async ({ output, status }) => {
+      eventsTrace.mockResolvedValue({ ...execution, output });
+      expect(await getEvaluationExecutionReasoning(score)).toEqual({
+        reasoning: null,
+        reasoningStatus: status,
+      });
+    },
+  );
+
+  it("distinguishes a mismatched execution from missing output", async () => {
+    eventsTrace.mockResolvedValue({
+      ...execution,
+      projectId: "another-project",
+    });
+    expect(await getEvaluationExecutionReasoning(score)).toEqual({
+      reasoning: null,
+      reasoningStatus: "identity_mismatch",
+    });
+    expect(legacyTrace).not.toHaveBeenCalled();
+  });
+
   it("returns the original real comment without reading any execution", async () => {
     expect(
       await getEvaluationExecutionReasoning({
         ...score,
         comment: fullReasoning,
       }),
-    ).toBe(fullReasoning);
+    ).toEqual({ reasoning: fullReasoning, reasoningStatus: "available" });
     expect(eventsTrace).not.toHaveBeenCalled();
     expect(legacyTrace).not.toHaveBeenCalled();
   });
@@ -49,9 +97,9 @@ describe("Decision Quality linked execution reasoning", () => {
     "recovers missing comment %j from the exact linked execution",
     async (comment) => {
       eventsTrace.mockResolvedValue(execution);
-      expect(await getEvaluationExecutionReasoning({ ...score, comment })).toBe(
-        fullReasoning,
-      );
+      expect(
+        await getEvaluationExecutionReasoning({ ...score, comment }),
+      ).toEqual({ reasoning: fullReasoning, reasoningStatus: "available" });
       expect(eventsTrace).toHaveBeenCalledWith({
         projectId: score.projectId,
         traceId: score.executionTraceId,
@@ -66,8 +114,40 @@ describe("Decision Quality linked execution reasoning", () => {
       ...execution,
       output: { score: "incorrect", scoreExplanation: fullReasoning },
     });
-    expect(await getEvaluationExecutionReasoning(score)).toBe(fullReasoning);
+    expect(await getEvaluationExecutionReasoning(score)).toEqual({
+      reasoning: fullReasoning,
+      reasoningStatus: "available",
+    });
   });
+
+  it.each(["events", "legacy"] as const)(
+    "recovers full untruncated %s output from the linked execution",
+    async (storage) => {
+      const longReasoning = "Complete reasoning. ".repeat(10000);
+      const storedExecution = {
+        ...execution,
+        output: JSON.stringify({
+          score: "incorrect",
+          scoreExplanation: longReasoning,
+        }),
+      };
+      eventsTrace.mockResolvedValue(
+        storage === "events" ? storedExecution : undefined,
+      );
+      legacyTrace.mockResolvedValue(storedExecution);
+      expect(await getEvaluationExecutionReasoning(score)).toEqual({
+        reasoning: longReasoning,
+        reasoningStatus: "available",
+      });
+      expect(
+        storage === "events" ? eventsTrace : legacyTrace,
+      ).toHaveBeenCalledWith({
+        projectId: score.projectId,
+        traceId: score.executionTraceId,
+        renderingProps: { truncated: false, shouldJsonParse: true },
+      });
+    },
+  );
 
   it("reads JSON output from the same legacy execution when no events execution exists", async () => {
     eventsTrace.mockResolvedValue(undefined);
@@ -75,7 +155,10 @@ describe("Decision Quality linked execution reasoning", () => {
       ...execution,
       output: JSON.stringify(execution.output),
     });
-    expect(await getEvaluationExecutionReasoning(score)).toBe(fullReasoning);
+    expect(await getEvaluationExecutionReasoning(score)).toEqual({
+      reasoning: fullReasoning,
+      reasoningStatus: "available",
+    });
     expect(legacyTrace).toHaveBeenCalledWith(
       expect.objectContaining({
         projectId: score.projectId,
@@ -90,7 +173,7 @@ describe("Decision Quality linked execution reasoning", () => {
         ...score,
         executionTraceId: null,
       }),
-    ).toBeNull();
+    ).toEqual({ reasoning: null, reasoningStatus: "missing_link" });
     expect(eventsTrace).not.toHaveBeenCalled();
     expect(legacyTrace).not.toHaveBeenCalled();
   });
@@ -119,7 +202,9 @@ describe("Decision Quality linked execution reasoning", () => {
     "rejects mismatched identity or test provenance without another lookup",
     async (invalidExecution) => {
       eventsTrace.mockResolvedValue(invalidExecution);
-      expect(await getEvaluationExecutionReasoning(score)).toBeNull();
+      expect(
+        (await getEvaluationExecutionReasoning(score)).reasoning,
+      ).toBeNull();
       expect(legacyTrace).not.toHaveBeenCalled();
     },
   );
@@ -135,19 +220,28 @@ describe("Decision Quality linked execution reasoning", () => {
     "returns no reasoning for missing or invalid linked output %j",
     async (output) => {
       eventsTrace.mockResolvedValue({ ...execution, output });
-      expect(await getEvaluationExecutionReasoning(score)).toBeNull();
+      expect(
+        (await getEvaluationExecutionReasoning(score)).reasoning,
+      ).toBeNull();
     },
   );
 
   it("returns no reasoning if both repositories have no linked execution", async () => {
     eventsTrace.mockResolvedValue(undefined);
     legacyTrace.mockResolvedValue(undefined);
-    expect(await getEvaluationExecutionReasoning(score)).toBeNull();
+    expect(await getEvaluationExecutionReasoning(score)).toEqual({
+      reasoning: null,
+      reasoningStatus: "missing_execution",
+    });
   });
 
-  it("does not fall back after an execution read fails", async () => {
+  it("reports a read failure when events fail and legacy has no execution", async () => {
     eventsTrace.mockRejectedValue(new Error("unavailable"));
-    expect(await getEvaluationExecutionReasoning(score)).toBeNull();
-    expect(legacyTrace).not.toHaveBeenCalled();
+    legacyTrace.mockResolvedValue(undefined);
+    expect(await getEvaluationExecutionReasoning(score)).toEqual({
+      reasoning: null,
+      reasoningStatus: "read_error",
+    });
+    expect(legacyTrace).toHaveBeenCalledOnce();
   });
 });

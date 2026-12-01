@@ -75,6 +75,38 @@ describe("Field Review Decision Quality", () => {
   );
 
   it.each([
+    ["missing_output", "Reasoning was not saved for this evaluation"],
+    [
+      "identity_mismatch",
+      "Reasoning unavailable: execution does not match this evaluation.",
+    ],
+    ["test_execution", "Reasoning unavailable: linked execution is a test."],
+    [
+      "unsupported_output",
+      "Reasoning unavailable: execution output format is unsupported.",
+    ],
+    ["read_error", "Reasoning unavailable: execution could not be read."],
+    [
+      "missing_execution",
+      "Reasoning unavailable: linked execution was not found.",
+    ],
+    ["missing_link", "Reasoning unavailable: no linked execution."],
+  ])("renders the %s recovery status", (reasoningStatus, message) => {
+    useQuery.mockReturnValue({
+      data: {
+        verdict: "incorrect",
+        reasoning: null,
+        reasoningStatus,
+        timestamp: "2026-12-01T10:00:00Z",
+        durationMs: null,
+        estimatedCostUsd: null,
+      },
+    });
+    render(<FieldReviewPage />);
+    expect(screen.getByText(message)).toBeTruthy();
+  });
+
+  it.each([
     {
       durationMs: 2500,
       estimatedCostUsd: 0.012345,

@@ -111,7 +111,19 @@ export default function FieldReviewPage() {
                   {decisionQuality.data.reasoning?.trim() &&
                   decisionQuality.data.reasoning.trim() !== "placeholder"
                     ? decisionQuality.data.reasoning
-                    : "Reasoning was not saved for this evaluation"}
+                    : decisionQuality.data.reasoningStatus === "identity_mismatch"
+                      ? "Reasoning unavailable: execution does not match this evaluation."
+                      : decisionQuality.data.reasoningStatus === "test_execution"
+                        ? "Reasoning unavailable: linked execution is a test."
+                        : decisionQuality.data.reasoningStatus === "unsupported_output"
+                          ? "Reasoning unavailable: execution output format is unsupported."
+                          : decisionQuality.data.reasoningStatus === "read_error"
+                            ? "Reasoning unavailable: execution could not be read."
+                            : decisionQuality.data.reasoningStatus === "missing_execution"
+                              ? "Reasoning unavailable: linked execution was not found."
+                              : decisionQuality.data.reasoningStatus === "missing_link"
+                                ? "Reasoning unavailable: no linked execution."
+                                : "Reasoning was not saved for this evaluation"}
                 </p>
               </>
             ) : (
