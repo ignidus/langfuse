@@ -145,6 +145,19 @@ describe("codeEvalExecutionQueueProcessor", () => {
     });
   });
 
+  it("retains completed evaluator state after a final publication failure", async () => {
+    const { AhFieldPublicationError } =
+      await import("../../features/evaluation/observationEval/ahFieldPublisher");
+    const error = new AhFieldPublicationError(new Error("publication failed"));
+    vi.mocked(processObservationEval).mockRejectedValueOnce(error);
+    await expect(
+      codeEvalExecutionQueueProcessor(
+        createMockJob({ attemptsMade: 9, opts: { attempts: 10 } }),
+      ),
+    ).rejects.toBe(error);
+    expect(prisma.jobExecution.update).not.toHaveBeenCalled();
+  });
+
   it("records schedule-to-first-attempt latency only for the initial attempt", async () => {
     const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
 

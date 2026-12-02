@@ -1,4 +1,3 @@
-import { InvokeCommand, LambdaClient } from "@aws-sdk/client-lambda";
 import { z } from "zod";
 import {
   DEFAULT_TRACE_ENVIRONMENT,
@@ -6,6 +5,8 @@ import {
   extractObservationVariables,
   logger,
   recordIncrement,
+  classifyEvaluatorLlmError,
+  createW3CTraceId,
 } from "@langfuse/shared/src/server";
 import { isEvalTargetEnvironmentAllowed } from "../isEvalTargetEnvironmentAllowed";
 import {
@@ -24,7 +25,10 @@ import {
   type JobExecution,
 } from "@prisma/client";
 import { prisma, JobExecutionStatus } from "@langfuse/shared/src/db";
-import { UnrecoverableError } from "../../../errors/UnrecoverableError";
+import {
+  UnrecoverableError,
+  isUnrecoverableError,
+} from "../../../errors/UnrecoverableError";
 import { buildEvalExecutionData } from "@langfuse/shared/src/server";
 import {
   completeEvalExecution,
@@ -38,14 +42,15 @@ import { runLLMAsJudgeEvaluation } from "../evalService";
 import { executeCodeBasedEvaluation } from "../codeBased";
 import { getEvalS3StorageClient } from "../s3StorageClient";
 import { type ObservationForEval } from "./types";
-import { env } from "../../../env";
-
-const ahFieldScoreLambdaClient = new LambdaClient({
-  requestHandler: {
-    requestTimeout: 10_000,
-    throwOnRequestTimeout: true,
-  },
-});
+import {
+  completeAhFieldPublication,
+  createAhFieldPublisher,
+  type AhFieldCheckpoint,
+  type AhFieldPublisher,
+  type AhFieldAttempt,
+  AhFieldPublicationError,
+  ahPublicationId,
+} from "./ahFieldPublisher";
 
 /**
  * Dependencies for processing observation evals.
@@ -54,6 +59,7 @@ const ahFieldScoreLambdaClient = new LambdaClient({
 export interface ObservationEvalProcessorDeps {
   downloadObservationFromS3: (path: string) => Promise<string>;
   evalExecutionDeps: EvalExecutionDeps;
+  ahFieldPublisher?: AhFieldPublisher;
 }
 
 /**
@@ -121,14 +127,75 @@ export async function processObservationEval(
 
   // Observation eval executions may already be terminal if the evaluator was
   // blocked after scheduling or the queue job was redelivered after processing.
-  if (
-    job.status === "CANCELLED" ||
-    job.status === "ERROR" ||
-    job.status === "COMPLETED"
-  ) {
+  if (job.status === "CANCELLED" || job.status === "ERROR") {
     logger.debug(`Job execution ${event.jobExecutionId} is already terminal.`);
 
     return "skipped";
+  }
+
+  const publisher = deps.ahFieldPublisher ?? createAhFieldPublisher();
+  const replay = async (checkpoint: AhFieldCheckpoint) => {
+    if (
+      checkpoint.projectId !== event.projectId ||
+      checkpoint.jobExecutionId !== event.jobExecutionId ||
+      checkpoint.traceId !== job.jobInputTraceId ||
+      checkpoint.observationId !== job.jobInputObservationId
+    )
+      throw new Error("AH publication checkpoint target mismatch");
+    await completeAhFieldPublication(checkpoint, publisher, (result) =>
+      completeEvalExecution({
+        projectId: event.projectId,
+        jobExecutionId: event.jobExecutionId,
+        traceId: job.jobInputTraceId,
+        observationId: job.jobInputObservationId,
+        environment: checkpoint.environment,
+        deps: deps.evalExecutionDeps,
+        result,
+      }),
+    );
+  };
+  const recoverAttempt = async (attempt: AhFieldAttempt) => {
+    if (
+      attempt.projectId !== event.projectId ||
+      attempt.jobExecutionId !== event.jobExecutionId ||
+      attempt.traceId !== job.jobInputTraceId ||
+      attempt.observationId !== job.jobInputObservationId
+    )
+      throw new AhFieldPublicationError(
+        new Error("AH publication attempt target mismatch"),
+      );
+    const result = await publisher.recover?.(attempt);
+    if (!result)
+      throw new AhFieldPublicationError(
+        new Error(
+          "AH reconciliation required: the started execution has no recoverable result; model will not be called again",
+        ),
+      );
+    const checkpoint = {
+      ...attempt,
+      result,
+      scoresSaved: false,
+      published: false,
+    };
+    await publisher.save(checkpoint);
+    await replay(checkpoint);
+  };
+  if (job.status === "COMPLETED") {
+    const checkpoint = await publisher.load(
+      event.projectId,
+      event.jobExecutionId,
+    );
+    if (!checkpoint) {
+      const attempt = await publisher.loadAttempt?.(
+        event.projectId,
+        event.jobExecutionId,
+      );
+      if (!attempt) return "skipped";
+      await recoverAttempt(attempt);
+      return "completed";
+    }
+    await replay(checkpoint);
+    return "completed";
   }
 
   const resolved = await resolveObservationEvalExecution({
@@ -141,6 +208,38 @@ export async function processObservationEval(
     return "cancelled";
   }
   const { config: evalJobConfig, template } = resolved;
+  const category = publisher.category(
+    resolved.type === "v2" ? resolved.evaluatorId : template.id,
+    template.name,
+  );
+  let previousAttempt: AhFieldAttempt | null = null;
+  if (category) {
+    const checkpoint = await publisher.load(
+      event.projectId,
+      event.jobExecutionId,
+    );
+    if (checkpoint) {
+      await replay(checkpoint);
+      return "completed";
+    }
+    previousAttempt =
+      (await publisher.loadAttempt?.(event.projectId, event.jobExecutionId)) ??
+      null;
+    if (previousAttempt?.phase === "started") {
+      await recoverAttempt(previousAttempt);
+      return "completed";
+    }
+    if (
+      previousAttempt &&
+      (previousAttempt.traceId !== job.jobInputTraceId ||
+        previousAttempt.observationId !== job.jobInputObservationId ||
+        previousAttempt.evaluatorId !==
+          (resolved.type === "v2" ? resolved.evaluatorId : template.id))
+    )
+      throw new AhFieldPublicationError(
+        new Error("AH publication attempt target mismatch"),
+      );
+  }
 
   if (!canRunEvalRule(evalJobConfig, event.executionMode)) {
     logger.debug(
@@ -261,28 +360,113 @@ export async function processObservationEval(
     deps: deps.evalExecutionDeps,
   };
 
+  const attempt: AhFieldAttempt | null = category
+    ? {
+        projectId: event.projectId,
+        jobExecutionId: event.jobExecutionId,
+        publication_id:
+          previousAttempt?.publication_id ??
+          ahPublicationId(event.projectId, event.jobExecutionId),
+        score_timestamp:
+          previousAttempt?.score_timestamp ?? new Date().toISOString(),
+        traceId: job.jobInputTraceId,
+        observationId: job.jobInputObservationId,
+        environment: executionParams.environment,
+        evaluatorId:
+          resolved.type === "v2" ? resolved.evaluatorId : template.id,
+        evaluatorName: template.name,
+        category,
+        phase: "started",
+        executionTraceId: createW3CTraceId(event.jobExecutionId),
+        scoreName: evalJobConfig.scoreName,
+        executionMetadata: executionParams.executionMetadata,
+        evaluationContext: executionParams.evaluationContext,
+      }
+    : null;
+  if (attempt) {
+    if (!publisher.saveAttempt)
+      throw new AhFieldPublicationError(
+        new Error("AH publication attempt persistence unavailable"),
+      );
+    await publisher.saveAttempt(attempt);
+  }
   let executionResult: EvalExecutionResult;
-  switch (template.type) {
-    case EvalTemplateType.LLM_AS_JUDGE:
-      executionResult = await runLLMAsJudgeEvaluation({
-        ...executionParams,
-        template,
-        // A self-inflicted pause targets the evaluator, so every rule using it
-        // stops; legacy executions pause their job configuration instead.
-        ...(resolved.type === "v2"
-          ? { evaluatorId: resolved.evaluatorId }
-          : {}),
-      });
-      break;
-    case EvalTemplateType.CODE:
-      executionResult = await executeCodeBasedEvaluation({
-        ...executionParams,
-        template,
-        ...(resolved.type === "v2"
-          ? { evaluatorId: resolved.evaluatorId }
-          : {}),
-      });
-      break;
+  try {
+    switch (template.type) {
+      case EvalTemplateType.LLM_AS_JUDGE:
+        executionResult = await runLLMAsJudgeEvaluation({
+          ...executionParams,
+          template,
+          // A self-inflicted pause targets the evaluator, so every rule using it
+          // stops; legacy executions pause their job configuration instead.
+          ...(resolved.type === "v2"
+            ? { evaluatorId: resolved.evaluatorId }
+            : {}),
+        });
+        break;
+      case EvalTemplateType.CODE:
+        executionResult = await executeCodeBasedEvaluation({
+          ...executionParams,
+          template,
+          ...(resolved.type === "v2"
+            ? { evaluatorId: resolved.evaluatorId }
+            : {}),
+        });
+        break;
+    }
+  } catch (error) {
+    if (
+      attempt &&
+      (classifyEvaluatorLlmError(error) || isUnrecoverableError(error))
+    ) {
+      try {
+        await publisher.saveAttempt!({ ...attempt, phase: "provider_failed" });
+      } catch {
+        logger.warn(
+          "AH provider failure state could not be saved; retry requires reconciliation",
+        );
+      }
+      throw error;
+    }
+    if (attempt)
+      throw new AhFieldPublicationError(
+        new Error(
+          "AH reconciliation required after an uncertain evaluation failure",
+          { cause: error },
+        ),
+      );
+    throw error;
+  }
+
+  if (category) {
+    const pending = {
+      publication_id: attempt!.publication_id,
+      score_timestamp: attempt!.score_timestamp,
+      projectId: event.projectId,
+      jobExecutionId: event.jobExecutionId,
+      traceId: executionParams.job.jobInputTraceId,
+      observationId: executionParams.job.jobInputObservationId,
+      environment: executionParams.environment,
+      evaluatorId: resolved.type === "v2" ? resolved.evaluatorId : template.id,
+      evaluatorName: template.name,
+      category,
+      result: executionResult,
+      scoresSaved: false,
+      published: false,
+    };
+    await publisher.save(pending);
+    await completeAhFieldPublication(pending, publisher, (result) =>
+      completeEvalExecution({
+        projectId: event.projectId,
+        jobExecutionId: event.jobExecutionId,
+        traceId: pending.traceId,
+        observationId: pending.observationId,
+        environment: pending.environment,
+        deps: deps.evalExecutionDeps,
+        result,
+      }),
+    );
+    return "completed";
   }
 
   await completeEvalExecution({
@@ -293,16 +477,6 @@ export async function processObservationEval(
     environment: executionParams.environment,
     deps: executionParams.deps,
     result: executionResult,
-  });
-
-  // Non-blocking async invoke for the Allied Health field evaluator.
-  void notifyAhFieldEvaluatorLambda({
-    traceId: executionParams.job.jobInputTraceId,
-    observationId: executionParams.job.jobInputObservationId,
-    environment: executionParams.environment,
-    evaluatorId: resolved.type === "v2" ? resolved.evaluatorId : template.id,
-    evaluatorName: template.name,
-    scores: executionResult.scores,
   });
 
   return "completed";
@@ -556,121 +730,4 @@ function buildV2Execution(params: {
     evaluatorId: evaluator.id,
     evaluatorVersionId: version.id,
   };
-}
-
-/**
- * Non-blocking invocation of the Allied Health field score processor.
- * The Lambda reads the completed evaluator result from Langfuse.
- * Logs failures but does not throw, ensuring evaluator completion is unaffected.
- */
-async function notifyAhFieldEvaluatorLambda({
-  traceId,
-  observationId,
-  environment,
-  evaluatorId,
-  evaluatorName,
-  scores,
-}: {
-  traceId: string | null;
-  observationId: string | null;
-  environment: string;
-  evaluatorId: string;
-  evaluatorName: string;
-  scores: EvalExecutionResult["scores"];
-}): Promise<void> {
-  const functionName = env.AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME;
-
-  if (!functionName) {
-    return;
-  }
-
-  const routes = [
-    {
-      evaluatorId: env.AH_FIELD_EVALUATOR_ID,
-      evaluatorName: env.AH_FIELD_EVALUATOR_NAME,
-      fieldCategory: undefined,
-    },
-    {
-      evaluatorId: env.AH_COVERAGE_FIELD_EVALUATOR_ID,
-      evaluatorName: env.AH_COVERAGE_FIELD_EVALUATOR_NAME,
-      fieldCategory: "coverage_claims_documents",
-    },
-    {
-      evaluatorId: env.AH_OPERATIONS_FIELD_EVALUATOR_ID,
-      evaluatorName: env.AH_OPERATIONS_FIELD_EVALUATOR_NAME,
-      fieldCategory: "operations_class_staffing",
-    },
-  ] as const;
-
-  const route = routes.find(
-    ({ evaluatorId: configuredId, evaluatorName: configuredName }) => {
-      if (configuredId) {
-        return evaluatorId === configuredId;
-      }
-      return configuredName ? evaluatorName === configuredName : false;
-    },
-  );
-
-  if (!route) {
-    return;
-  }
-
-  const evaluatorJson =
-    route.fieldCategory === undefined
-      ? scores.find((score) => score.comment?.includes("fields"))?.comment
-      : scores.find((score) => {
-          if (!score.comment) {
-            return false;
-          }
-
-          try {
-            const parsed: unknown = JSON.parse(score.comment);
-            return (
-              typeof parsed === "object" &&
-              parsed !== null &&
-              !Array.isArray(parsed) &&
-              Array.isArray((parsed as { fields?: unknown }).fields)
-            );
-          } catch {
-            return false;
-          }
-        })?.comment;
-
-  if (route.fieldCategory !== undefined && !evaluatorJson) {
-    return;
-  }
-
-  try {
-    await ahFieldScoreLambdaClient.send(
-      new InvokeCommand({
-        FunctionName: functionName,
-        InvocationType: "Event",
-        Payload: Buffer.from(
-          JSON.stringify({
-            trace_id: traceId,
-            observation_id: observationId,
-            environment:
-              environment === "default" ? "development" : environment,
-            evaluator_score_name: evaluatorName,
-            write_scores: true,
-            ...(evaluatorJson ? { evaluator_json: evaluatorJson } : {}),
-            ...(route.fieldCategory
-              ? { field_category: route.fieldCategory }
-              : {}),
-          }),
-        ),
-      }),
-    );
-  } catch (error) {
-    logger.warn(
-      `Failed to invoke AH field evaluator Lambda: ${error instanceof Error ? error.message : String(error)}`,
-      {
-        traceId,
-        observationId,
-        evaluatorId,
-        evaluatorName,
-        error: error instanceof Error ? error.stack : undefined,
-      },
-    );
-  }
 }

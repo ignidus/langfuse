@@ -15,6 +15,7 @@ import {
 } from "@langfuse/shared/src/server";
 import { createEvalJobs, evaluate } from "../features/evaluation/evalService";
 import { processObservationEval } from "../features/evaluation/observationEval";
+import { AhFieldPublicationError } from "../features/evaluation/observationEval/ahFieldPublisher";
 import { createW3CTraceId, retryLLMRateLimitError } from "../features/utils";
 import { isUnrecoverableError } from "../errors/UnrecoverableError";
 import { retryObservationNotFound } from "../features/evaluation/retryObservationNotFound";
@@ -322,6 +323,17 @@ export const llmAsJudgeExecutionQueueProcessorBuilder =
 
       return true;
     } catch (e) {
+      if (e instanceof AhFieldPublicationError) {
+        logger.error(
+          "AH field publication failed; completed evaluator result retained for retry",
+          {
+            projectId: job.data.payload.projectId,
+            jobExecutionId: job.data.payload.jobExecutionId,
+            error: e.message,
+          },
+        );
+        throw e;
+      }
       const llmError = classifyEvaluatorLlmError(e);
       const executionTraceId = createW3CTraceId(
         job.data.payload.jobExecutionId,

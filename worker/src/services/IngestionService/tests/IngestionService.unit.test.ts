@@ -985,6 +985,10 @@ describe("IngestionService unit tests", () => {
         TableName.Scores,
         expect.anything(),
       );
+      expect(addToQueue.mock.calls[0]?.[1]).toMatchObject({
+        id: "score-id",
+        timestamp: convertDateToClickhouseDateTime(new Date(timestamp)),
+      });
       return addToQueue.mock.calls[0]?.[1].string_value;
     };
 

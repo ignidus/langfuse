@@ -27,6 +27,19 @@ import {
 import { UnrecoverableError } from "../../../../errors/UnrecoverableError";
 
 const lambdaSendMock = vi.hoisted(() => vi.fn());
+const publicationFiles = vi.hoisted(() => new Map<string, unknown>());
+vi.mock("../../s3StorageClient", () => ({
+  getEvalS3StorageClient: () => ({
+    uploadJson: async (key: string, value: unknown) => {
+      publicationFiles.set(key, value);
+    },
+    listFiles: async (prefix: string) =>
+      [...publicationFiles.keys()]
+        .filter((key) => key.startsWith(prefix))
+        .map((file) => ({ file })),
+    download: async (key: string) => JSON.stringify(publicationFiles.get(key)),
+  }),
+}));
 
 vi.mock("@aws-sdk/client-lambda", () => ({
   LambdaClient: class {
@@ -1322,6 +1335,23 @@ describe("processObservationEval", () => {
 
   describe("AH field evaluator Lambda integration", () => {
     let originalEnv: NodeJS.ProcessEnv;
+    const evaluatorJsonFor = (field: string) =>
+      JSON.stringify({
+        category: "Submission Identity and Contact",
+        overall_verdict: "incorrect",
+        fields: [
+          {
+            field,
+            workato_value: "123",
+            original_pdf_value: "124",
+            verdict: "incorrect",
+            review_fail_reason: "Different source value",
+            pdf_page_question: "Page 2",
+            was_blank: false,
+          },
+        ],
+        overall_reason: "total=1, correct=0, needs_review=0, incorrect=1",
+      });
 
     beforeEach(() => {
       originalEnv = { ...process.env };
@@ -1333,19 +1363,68 @@ describe("processObservationEval", () => {
       delete process.env.AH_OPERATIONS_FIELD_EVALUATOR_NAME;
       delete process.env.AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME;
       lambdaSendMock.mockReset();
-      lambdaSendMock.mockResolvedValue({});
+      publicationFiles.clear();
+      lambdaSendMock.mockImplementation(async ({ input }) => {
+        const payload = JSON.parse(Buffer.from(input.Payload).toString("utf8"));
+        const result = JSON.parse(payload.evaluator_json);
+        return {
+          StatusCode: 200,
+          Payload: Buffer.from(
+            JSON.stringify({
+              statusCode: 200,
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                mode: "write",
+                publication_id: payload.publication_id,
+                score_timestamp: payload.score_timestamp,
+                evaluated_field_count: result.fields.length,
+                created_scores: result.fields.map(
+                  ({ field }: { field: string }) => ({
+                    field,
+                    field_review_http_status: 200,
+                  }),
+                ),
+                created_dashboard_counts: [
+                  "correct",
+                  "needs_review",
+                  "incorrect",
+                ].map((verdict) => ({
+                  verdict,
+                  count: result.fields.filter(
+                    (field: { verdict: string }) => field.verdict === verdict,
+                  ).length,
+                  dashboard_http_status: 200,
+                })),
+                created_dashboard_quality_score: { dashboard_http_status: 200 },
+              }),
+            }),
+          ),
+        };
+      });
     });
 
     afterEach(() => {
       process.env = originalEnv;
-      vi.resetModules();
     });
 
     const setupLambdaEval = async (
       evaluatorName: string,
       scoreComment?: string | null,
     ) => {
-      vi.resetModules();
+      const { env: workerEnv } = await import("../../../../env");
+      for (const key of [
+        "AH_FIELD_EVALUATOR_ID",
+        "AH_FIELD_EVALUATOR_NAME",
+        "AH_COVERAGE_FIELD_EVALUATOR_ID",
+        "AH_COVERAGE_FIELD_EVALUATOR_NAME",
+        "AH_OPERATIONS_FIELD_EVALUATOR_ID",
+        "AH_OPERATIONS_FIELD_EVALUATOR_NAME",
+        "AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME",
+      ] as const) {
+        const value = process.env[key];
+        if (value === undefined) delete workerEnv[key];
+        else workerEnv[key] = value;
+      }
       const [
         { processObservationEval: processEval },
         { prisma: processorPrisma },
@@ -1362,8 +1441,9 @@ describe("processObservationEval", () => {
         name: evaluatorName,
       });
       const config = createMockJobConfiguration({
-        id: "config-123",
+        id: "ah-fields-123",
         projectId,
+        scoreName: evaluatorName,
         evalTemplateId: template.id,
         evalTemplate: template,
       });
@@ -1384,23 +1464,26 @@ describe("processObservationEval", () => {
 
       (processorPrisma.jobExecution.findFirst as Mock).mockResolvedValue(job);
       mockMigratedAssignment(config, processorPrisma);
-      (runEvaluation as Mock).mockResolvedValue(
-        scoreComment === undefined
-          ? mockEvalExecutionResult
-          : {
-              ...mockEvalExecutionResult,
-              scores: mockEvalExecutionResult.scores.map((score) => ({
-                ...score,
-                comment: scoreComment,
-              })),
-            },
-      );
+      (runEvaluation as Mock).mockResolvedValue({
+        ...mockEvalExecutionResult,
+        scores: mockEvalExecutionResult.scores.map((score) => ({
+          ...score,
+          dataType: "CATEGORICAL",
+          value: "incorrect",
+          comment:
+            scoreComment === undefined
+              ? evaluatorJsonFor("policy_number")
+              : scoreComment,
+        })),
+      });
 
       const deps = createMockProcessorDeps({
         downloadObservationFromS3: vi
           .fn()
           .mockResolvedValue(JSON.stringify(observation)),
       });
+      const { createAhFieldPublisher } = await import("../ahFieldPublisher");
+      deps.ahFieldPublisher = createAhFieldPublisher();
 
       return { processEval, deps };
     };
@@ -1435,28 +1518,34 @@ describe("processObservationEval", () => {
       process.env.AH_FIELD_EVALUATOR_ID = "evaluator-ah-fields-123";
       process.env.AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME =
         "allied-health-field-score-exploder-dev";
-      const evaluatorJson = JSON.stringify({
-        fields: [{ name: "patient_name", value: "Ada Lovelace" }],
-      });
+      const evaluatorJson = evaluatorJsonFor("patient_name");
       const { processEval, deps } = await setupLambdaEval(
         "AH Field Accuracy - Submission Identity & Contact",
         evaluatorJson,
       );
 
-      const { command, payload } = await invokeAndReadCommand(processEval, deps);
+      const { command, payload } = await invokeAndReadCommand(
+        processEval,
+        deps,
+      );
 
       expect(lambdaSendMock).toHaveBeenCalledTimes(1);
       expect(command).toMatchObject({
         FunctionName: "allied-health-field-score-exploder-dev",
-        InvocationType: "Event",
+        InvocationType: "RequestResponse",
       });
       expect(payload).toEqual({
+        publication_id: expect.any(String),
+        score_timestamp: expect.any(String),
         trace_id: "trace-abc",
         observation_id: "obs-xyz",
-        environment: "development",
+        environment: "default",
         evaluator_score_name:
           "AH Field Accuracy - Submission Identity & Contact",
         write_scores: true,
+        write_dashboard_scores_only: false,
+        render_html: false,
+        field_category: "identity_contact",
         evaluator_json: evaluatorJson,
       });
     });
@@ -1467,9 +1556,7 @@ describe("processObservationEval", () => {
       process.env.AH_OPERATIONS_FIELD_EVALUATOR_ID = "evaluator-ah-fields-123";
       process.env.AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME =
         "allied-health-field-score-exploder-dev";
-      const evaluatorJson = JSON.stringify({
-        fields: [{ name: "claim_status", value: "active" }],
-      });
+      const evaluatorJson = evaluatorJsonFor("claim_status");
       const { processEval, deps } = await setupLambdaEval(
         "AH Coverage Claims Evaluator",
         evaluatorJson,
@@ -1479,11 +1566,15 @@ describe("processObservationEval", () => {
 
       expect(lambdaSendMock).toHaveBeenCalledTimes(1);
       expect(payload).toEqual({
+        publication_id: expect.any(String),
+        score_timestamp: expect.any(String),
         trace_id: "trace-abc",
         observation_id: "obs-xyz",
-        environment: "development",
+        environment: "default",
         evaluator_score_name: "AH Coverage Claims Evaluator",
         write_scores: true,
+        write_dashboard_scores_only: false,
+        render_html: false,
         evaluator_json: evaluatorJson,
         field_category: "coverage_claims_documents",
       });
@@ -1494,9 +1585,7 @@ describe("processObservationEval", () => {
         "AH Operations Class Staffing Evaluator";
       process.env.AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME =
         "allied-health-field-score-exploder-dev";
-      const evaluatorJson = JSON.stringify({
-        fields: [{ name: "staffing_level", value: "adequate" }],
-      });
+      const evaluatorJson = evaluatorJsonFor("staffing_level");
       const { processEval, deps } = await setupLambdaEval(
         "AH Operations Class Staffing Evaluator",
         evaluatorJson,
@@ -1506,11 +1595,15 @@ describe("processObservationEval", () => {
 
       expect(lambdaSendMock).toHaveBeenCalledTimes(1);
       expect(payload).toEqual({
+        publication_id: expect.any(String),
+        score_timestamp: expect.any(String),
         trace_id: "trace-abc",
         observation_id: "obs-xyz",
-        environment: "development",
+        environment: "default",
         evaluator_score_name: "AH Operations Class Staffing Evaluator",
         write_scores: true,
+        write_dashboard_scores_only: false,
+        render_html: false,
         evaluator_json: evaluatorJson,
         field_category: "operations_class_staffing",
       });
@@ -1524,7 +1617,7 @@ describe("processObservationEval", () => {
       process.env.AH_COVERAGE_FIELD_EVALUATOR_NAME = "Different coverage name";
       process.env.AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME =
         "allied-health-field-score-exploder-dev";
-      const evaluatorJson = JSON.stringify({ fields: [{ name: "claim_id" }] });
+      const evaluatorJson = evaluatorJsonFor("claim_id");
       const { processEval, deps } = await setupLambdaEval(
         "AH Field Accuracy - Submission Identity & Contact",
         evaluatorJson,
@@ -1549,8 +1642,7 @@ describe("processObservationEval", () => {
     ])(
       "does not invoke the Coverage route for $description",
       async ({ scoreComment }) => {
-        process.env.AH_COVERAGE_FIELD_EVALUATOR_ID =
-          "evaluator-ah-fields-123";
+        process.env.AH_COVERAGE_FIELD_EVALUATOR_ID = "evaluator-ah-fields-123";
         process.env.AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME =
           "allied-health-field-score-exploder-dev";
         const { processEval, deps } = await setupLambdaEval(
@@ -1558,15 +1650,39 @@ describe("processObservationEval", () => {
           scoreComment,
         );
 
-        await processEval({
-          event: baseEvent,
-          executionType: EvalTemplateType.LLM_AS_A_JUDGE,
-          deps,
-        });
+        await expect(
+          processEval({
+            event: baseEvent,
+            executionType: EvalTemplateType.LLM_AS_JUDGE,
+            deps,
+          }),
+        ).rejects.toThrow();
 
         expect(lambdaSendMock).not.toHaveBeenCalled();
+        expect(publicationFiles.size).toBe(2);
       },
     );
+
+    it("retains and reports Operations results without a valid fields array", async () => {
+      process.env.AH_OPERATIONS_FIELD_EVALUATOR_ID = "evaluator-ah-fields-123";
+      process.env.AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME =
+        "allied-health-field-score-exploder-dev";
+      const { processEval, deps } = await setupLambdaEval(
+        "AH Operations Class Staffing Evaluator",
+        JSON.stringify({ result: "no fields" }),
+      );
+
+      await expect(
+        processEval({
+          event: baseEvent,
+          executionType: EvalTemplateType.LLM_AS_JUDGE,
+          deps,
+        }),
+      ).rejects.toThrow();
+
+      expect(lambdaSendMock).not.toHaveBeenCalled();
+      expect(publicationFiles.size).toBe(2);
+    });
 
     it("keeps Identity ID precedence over its configured name", async () => {
       process.env.AH_FIELD_EVALUATOR_ID = "different-identity-id";
@@ -1581,25 +1697,26 @@ describe("processObservationEval", () => {
 
       await processEval({
         event: baseEvent,
-        executionType: EvalTemplateType.LLM_AS_A_JUDGE,
+        executionType: EvalTemplateType.LLM_AS_JUDGE,
         deps,
       });
 
       expect(lambdaSendMock).not.toHaveBeenCalled();
     });
 
-    it("omits evaluator_json when no score comment contains fields", async () => {
+    it("rejects placeholder comments instead of invoking without evaluator_json", async () => {
       process.env.AH_FIELD_EVALUATOR_ID = "evaluator-ah-fields-123";
       process.env.AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME =
         "allied-health-field-score-exploder-dev";
       const { processEval, deps } = await setupLambdaEval(
         "AH Field Accuracy - Submission Identity & Contact",
+        "placeholder",
       );
 
-      const { payload } = await invokeAndReadCommand(processEval, deps);
-
-      expect(lambdaSendMock).toHaveBeenCalledTimes(1);
-      expect(payload).not.toHaveProperty("evaluator_json");
+      await expect(invokeAndReadCommand(processEval, deps)).rejects.toThrow(
+        "placeholder",
+      );
+      expect(lambdaSendMock).not.toHaveBeenCalled();
     });
 
     it("uses the configured evaluator name only when no ID is configured", async () => {
@@ -1637,19 +1754,22 @@ describe("processObservationEval", () => {
       expect(lambdaSendMock).not.toHaveBeenCalled();
     });
 
-    it("does not invoke when the Lambda function name is missing", async () => {
+    it("retains the result for retry when the Lambda function name is missing", async () => {
       process.env.AH_FIELD_EVALUATOR_ID = "evaluator-ah-fields-123";
       const { processEval, deps } = await setupLambdaEval(
         "AH Field-Level Evaluator",
       );
 
-      await processEval({
-        event: baseEvent,
-        executionType: EvalTemplateType.LLM_AS_JUDGE,
-        deps,
-      });
+      await expect(
+        processEval({
+          event: baseEvent,
+          executionType: EvalTemplateType.LLM_AS_JUDGE,
+          deps,
+        }),
+      ).rejects.toThrow("not configured");
 
       expect(lambdaSendMock).not.toHaveBeenCalled();
+      expect(publicationFiles.size).toBe(2);
     });
 
     it("does not invoke when neither evaluator ID nor name is configured", async () => {
@@ -1668,7 +1788,7 @@ describe("processObservationEval", () => {
       expect(lambdaSendMock).not.toHaveBeenCalled();
     });
 
-    it("logs a rejected Lambda send without failing evaluator completion", async () => {
+    it("surfaces a rejected Lambda send while retaining the completed result", async () => {
       process.env.AH_FIELD_EVALUATOR_ID = "evaluator-ah-fields-123";
       process.env.AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME =
         "allied-health-field-score-exploder-dev";
@@ -1683,17 +1803,87 @@ describe("processObservationEval", () => {
           executionType: EvalTemplateType.LLM_AS_JUDGE,
           deps,
         }),
-      ).resolves.toBe("completed");
+      ).rejects.toThrow("Lambda invoke failed");
+      expect(publicationFiles.size).toBe(2);
+    });
 
-      const { logger } = await import("@langfuse/shared/src/server");
-      await vi.waitFor(() => {
-        expect(logger.warn).toHaveBeenCalledWith(
-          expect.stringContaining("Failed to invoke AH field evaluator Lambda"),
-          expect.objectContaining({
-            traceId: "trace-abc",
-            observationId: "obs-xyz",
-          }),
-        );
-      });
+    it("does not start the model when the initial attempt save fails", async () => {
+      process.env.AH_FIELD_EVALUATOR_ID = "evaluator-ah-fields-123";
+      process.env.AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME = "exploder-test";
+      const { processEval, deps } = await setupLambdaEval(
+        "AH Field Accuracy - Submission Identity & Contact",
+      );
+      vi.spyOn(deps.ahFieldPublisher!, "saveAttempt").mockRejectedValueOnce(
+        new Error("storage unavailable"),
+      );
+      await expect(invokeAndReadCommand(processEval, deps)).rejects.toThrow(
+        "storage unavailable",
+      );
+      expect(runLLMAsJudgeEvaluation).not.toHaveBeenCalled();
+      expect(lambdaSendMock).not.toHaveBeenCalled();
+    });
+
+    it("recovers a started execution after uncertain result persistence without another model call", async () => {
+      process.env.AH_FIELD_EVALUATOR_ID = "evaluator-ah-fields-123";
+      process.env.AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME = "exploder-test";
+      const { processEval, deps } = await setupLambdaEval(
+        "AH Field Accuracy - Submission Identity & Contact",
+      );
+      vi.spyOn(deps.ahFieldPublisher!, "save").mockRejectedValueOnce(
+        new Error("uncertain result save"),
+      );
+      await expect(invokeAndReadCommand(processEval, deps)).rejects.toThrow(
+        "uncertain result save",
+      );
+      const result = await vi.mocked(runLLMAsJudgeEvaluation).mock.results[0]
+        .value;
+      vi.spyOn(deps.ahFieldPublisher!, "recover").mockResolvedValue(result);
+      const retainedAttempt = [...publicationFiles.values()][0] as {
+        publication_id: string;
+        score_timestamp: string;
+      };
+      const { payload } = await invokeAndReadCommand(processEval, deps);
+      expect(payload.publication_id).toBe(retainedAttempt.publication_id);
+      expect(payload.score_timestamp).toBe(retainedAttempt.score_timestamp);
+      expect(runLLMAsJudgeEvaluation).toHaveBeenCalledTimes(1);
+    });
+
+    it("requires reconciliation when a started execution cannot be recovered", async () => {
+      process.env.AH_FIELD_EVALUATOR_ID = "evaluator-ah-fields-123";
+      process.env.AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME = "exploder-test";
+      const { processEval, deps } = await setupLambdaEval(
+        "AH Field Accuracy - Submission Identity & Contact",
+      );
+      vi.spyOn(deps.ahFieldPublisher!, "save").mockRejectedValueOnce(
+        new Error("uncertain result save"),
+      );
+      await expect(invokeAndReadCommand(processEval, deps)).rejects.toThrow();
+      vi.spyOn(deps.ahFieldPublisher!, "recover").mockResolvedValue(null);
+      await expect(invokeAndReadCommand(processEval, deps)).rejects.toThrow(
+        "reconciliation required",
+      );
+      expect(runLLMAsJudgeEvaluation).toHaveBeenCalledTimes(1);
+      expect(lambdaSendMock).not.toHaveBeenCalled();
+    });
+
+    it("preserves known provider errors and their retry context", async () => {
+      process.env.AH_FIELD_EVALUATOR_ID = "evaluator-ah-fields-123";
+      process.env.AH_FIELD_SCORE_LAMBDA_FUNCTION_NAME = "exploder-test";
+      const { processEval, deps } = await setupLambdaEval(
+        "AH Field Accuracy - Submission Identity & Contact",
+      );
+      const error = new Error("API key not valid");
+      vi.mocked(runLLMAsJudgeEvaluation).mockRejectedValueOnce(error);
+      await expect(invokeAndReadCommand(processEval, deps)).rejects.toBe(error);
+      const attempt = [...publicationFiles.values()][0] as {
+        phase: string;
+        publication_id: string;
+        score_timestamp: string;
+      };
+      expect(attempt.phase).toBe("provider_failed");
+      const { payload } = await invokeAndReadCommand(processEval, deps);
+      expect(payload.publication_id).toBe(attempt.publication_id);
+      expect(payload.score_timestamp).toBe(attempt.score_timestamp);
     });
   });
+});

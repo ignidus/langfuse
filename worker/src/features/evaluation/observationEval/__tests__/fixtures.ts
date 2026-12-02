@@ -182,6 +182,12 @@ export function createMockProcessorDeps(
         .mockResolvedValue(JSON.stringify(defaultObservation)),
     evalExecutionDeps:
       overrides.evalExecutionDeps ?? createMockEvalExecutionDeps(),
+    ahFieldPublisher: {
+      category: vi.fn(),
+      load: vi.fn().mockResolvedValue(null),
+      save: vi.fn(),
+      publish: vi.fn(),
+    },
   };
 }
 
