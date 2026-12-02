@@ -11,6 +11,7 @@ import {
   traceException,
 } from "@langfuse/shared/src/server";
 import { processObservationEval } from "../features/evaluation/observationEval";
+import { AhFieldPublicationError } from "../features/evaluation/observationEval/ahFieldPublisher";
 import { createW3CTraceId } from "../features/utils";
 import { isUnrecoverableError } from "../errors/UnrecoverableError";
 import {
@@ -59,6 +60,17 @@ export const codeEvalExecutionQueueProcessorBuilder = (
 
       return true;
     } catch (e) {
+      if (e instanceof AhFieldPublicationError) {
+        logger.error(
+          "AH field publication failed; completed evaluator result retained for retry",
+          {
+            projectId: job.data.payload.projectId,
+            jobExecutionId: job.data.payload.jobExecutionId,
+            error: e.message,
+          },
+        );
+        throw e;
+      }
       const executionTraceId = createW3CTraceId(
         job.data.payload.jobExecutionId,
       );

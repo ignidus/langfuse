@@ -8,6 +8,8 @@ const observabilityMocks = vi.hoisted(() => ({
     attributes: Record<string, unknown>;
   }>,
   blockEvaluator: vi.fn().mockResolvedValue({ blockedEvaluatorIds: [] }),
+  generateLLMText: vi.fn(),
+  compileLangfuseMediaMessages: vi.fn(),
 }));
 
 vi.mock("@langfuse/shared/src/server", async (importOriginal) => {
@@ -17,6 +19,11 @@ vi.mock("@langfuse/shared/src/server", async (importOriginal) => {
   return {
     ...actual,
     blockEvaluator: observabilityMocks.blockEvaluator,
+    generateLLMText: observabilityMocks.generateLLMText,
+    compileLangfuseMediaMessages:
+      observabilityMocks.compileLangfuseMediaMessages,
+    createLLMOutput: (schema: z.ZodType) => ({ schema }),
+    recordIncrement: vi.fn(),
     instrumentAsync: vi.fn(
       async (
         { name }: { name: string },
@@ -44,10 +51,14 @@ vi.mock("@langfuse/shared/src/server", async (importOriginal) => {
 });
 
 import { executeLLMAsJudgeEvaluation } from "./evalService";
-import { createMockEvalExecutionDeps } from "./evalExecutionDeps";
+import {
+  createMockEvalExecutionDeps,
+  createProductionEvalExecutionDeps,
+} from "./evalExecutionDeps";
 import { UnrecoverableError } from "../../errors/UnrecoverableError";
 import {
   LLMValidationError,
+  validateAndInflateScore,
   type ExtractedVariable,
 } from "@langfuse/shared/src/server";
 import {
@@ -75,6 +86,8 @@ describe("executeLLMAsJudgeEvaluation", () => {
   beforeEach(() => {
     observabilityMocks.spans.length = 0;
     observabilityMocks.blockEvaluator.mockClear();
+    observabilityMocks.generateLLMText.mockReset();
+    observabilityMocks.compileLangfuseMediaMessages.mockReset();
   });
 
   // ============================================================================
@@ -288,6 +301,132 @@ describe("executeLLMAsJudgeEvaluation", () => {
         "eval.llm.outcome": "success",
       });
     });
+    it.each([
+      {
+        label: "categorical field JSON",
+        score: "incorrect",
+        outputDefinition: {
+          dataType: ScoreDataTypeEnum.CATEGORICAL,
+          reasoning: { description: "Return the field results as JSON" },
+          score: {
+            description: "Overall verdict",
+            categories: ["correct", "incorrect"],
+            shouldAllowMultipleMatches: false,
+          },
+        },
+        reasoning: JSON.stringify({
+          reasoning: "The policy number differs from the PDF.",
+          fields: [
+            {
+              name: "policy_number",
+              result: "incorrect",
+              reasoning: "The final digit differs on page 2.",
+            },
+          ],
+        }),
+      },
+      {
+        label: "numeric reasoning",
+        score: 0.75,
+        outputDefinition: {
+          dataType: ScoreDataTypeEnum.NUMERIC,
+          reasoning: { description: "Explain the summary score" },
+          score: { description: "Summary quality" },
+        },
+        reasoning:
+          "The summary includes the main findings but omits one detail.",
+      },
+      {
+        label: "literal categorical placeholder",
+        score: "incorrect",
+        outputDefinition: {
+          dataType: ScoreDataTypeEnum.CATEGORICAL,
+          reasoning: { description: "Return the field results as JSON" },
+          score: {
+            description: "Overall verdict",
+            categories: ["correct", "incorrect"],
+            shouldAllowMultipleMatches: false,
+          },
+        },
+        reasoning: "placeholder",
+      },
+    ])(
+      "preserves $label through score creation",
+      async ({ score, outputDefinition, reasoning }) => {
+        observabilityMocks.compileLangfuseMediaMessages.mockImplementation(
+          async ({
+            messages,
+          }: {
+            messages: Parameters<
+              ReturnType<typeof createMockEvalExecutionDeps>["callLLM"]
+            >[0]["messages"];
+          }) => ({ providerMessages: messages, traceMessages: messages }),
+        );
+        observabilityMocks.generateLLMText.mockImplementation(
+          async ({ output }: { output: { schema: z.ZodType } }) => ({
+            output: output.schema.parse({ score, scoreExplanation: reasoning }),
+          }),
+        );
+        const uploadScore = vi.fn(
+          async ({
+            projectId,
+            scoreId,
+            event,
+          }: Parameters<
+            ReturnType<typeof createMockEvalExecutionDeps>["uploadScore"]
+          >[0]) => {
+            const persistedScore = await validateAndInflateScore({
+              projectId,
+              scoreId,
+              body: event.body,
+            });
+            expect(persistedScore.comment).toBe(reasoning);
+          },
+        );
+        const enqueueScoreIngestion = vi.fn();
+        const productionCallLLM = createProductionEvalExecutionDeps().callLLM;
+        const callLLM = vi.fn(productionCallLLM);
+        const deps = createSuccessfulDeps({
+          callLLM,
+          uploadScore,
+          enqueueScoreIngestion,
+        });
+        await executeLLMAsJudgeEvaluation(
+          createExecutionParams({
+            template: { ...mockEvalTemplate, outputDefinition },
+            deps,
+          }),
+        );
+        const modelSchema = observabilityMocks.generateLLMText.mock.calls[0][0]
+          .output.schema as z.ZodType;
+        expect(z.toJSONSchema(modelSchema)).toMatchObject({
+          properties: { scoreExplanation: { type: "string" } },
+          required: expect.arrayContaining(["score", "scoreExplanation"]),
+        });
+        expect(
+          callLLM.mock.calls[0][0].structuredOutputSchema.safeParse({
+            score,
+            reasoning,
+          }).success,
+        ).toBe(true);
+        expect(uploadScore).toHaveBeenCalledOnce();
+        expect(uploadScore).toHaveBeenCalledWith(
+          expect.objectContaining({
+            projectId,
+            event: expect.objectContaining({
+              body: expect.objectContaining({
+                traceId: mockJobExecution.jobInputTraceId,
+                source: "EVAL",
+                dataType: outputDefinition.dataType,
+                value: score,
+                comment: reasoning,
+              }),
+            }),
+          }),
+        );
+        expect(enqueueScoreIngestion).toHaveBeenCalledOnce();
+      },
+    );
 
     it("should include observation ID in score when present", async () => {
       const uploadScore = vi.fn();

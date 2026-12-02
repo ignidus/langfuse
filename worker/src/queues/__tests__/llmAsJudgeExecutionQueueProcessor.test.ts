@@ -9,6 +9,7 @@ import {
 } from "vitest";
 import { Job } from "bullmq";
 import { UnrecoverableError } from "../../errors/UnrecoverableError";
+import { AhFieldPublicationError } from "../../features/evaluation/observationEval/ahFieldPublisher";
 
 const QueueName = {
   LLMAsJudgeExecution: "llm-as-a-judge-execution-queue",
@@ -193,6 +194,19 @@ describe("llmAsJudgeExecutionQueueProcessor", () => {
   });
 
   describe("successful processing", () => {
+    it("retains evaluator completion when publication fails on the last queue attempt", async () => {
+      const error = new AhFieldPublicationError(
+        new Error("publication failed"),
+      );
+      vi.mocked(processObservationEval).mockRejectedValueOnce(error);
+      await expect(
+        llmAsJudgeExecutionQueueProcessor(
+          createMockJob({ attemptsMade: 9, opts: { attempts: 10 } }),
+        ),
+      ).rejects.toBe(error);
+      expect(prisma.jobExecution.update).not.toHaveBeenCalled();
+    });
+
     it("should process observation eval successfully and return true", async () => {
       const job = createMockJob();
       const result = await llmAsJudgeExecutionQueueProcessor(job);
