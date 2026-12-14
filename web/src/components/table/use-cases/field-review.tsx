@@ -72,7 +72,7 @@ function FieldReviewTableForTrace({
     }
 
     return fieldReviewData.filter((row) => {
-      const normalizedResult = row.result.toLowerCase() as string;
+      const normalizedResult = row.result.toLowerCase().replace(/-/g, "_");
       const normalizedFilter = resultFilter.toLowerCase().replace(/-/g, "_");
       return normalizedResult === normalizedFilter;
     });
@@ -161,7 +161,9 @@ function FieldReviewTableForTrace({
                 {
                   fieldReviewData.filter((row) => {
                     if (filter.value === "all") return true;
-                    const normalized = row.result.toLowerCase();
+                    const normalized = row.result
+                      .toLowerCase()
+                      .replace(/-/g, "_");
                     const normalizedFilter = filter.value
                       .toLowerCase()
                       .replace(/-/g, "_");
@@ -218,7 +220,19 @@ function FieldReviewTableForTrace({
                   <p className="whitespace-pre-wrap break-words text-sm leading-6 text-muted-foreground">
                     {categoryReview.reasoning?.trim()
                       ? categoryReview.reasoning
-                      : "Reasoning was not recorded for this evaluation."}
+                      : categoryReview.reasoningStatus === "identity_mismatch"
+                        ? "Reasoning unavailable: execution does not match this evaluation."
+                        : categoryReview.reasoningStatus === "test_execution"
+                          ? "Reasoning unavailable: linked execution is a test."
+                          : categoryReview.reasoningStatus === "unsupported_output"
+                            ? "Reasoning unavailable: execution output format is unsupported."
+                            : categoryReview.reasoningStatus === "read_error"
+                              ? "Reasoning unavailable: execution could not be read."
+                              : categoryReview.reasoningStatus === "missing_execution"
+                                ? "Reasoning unavailable: linked execution was not found."
+                                : categoryReview.reasoningStatus === "missing_link"
+                                  ? "Reasoning unavailable: no linked execution."
+                                  : "Reasoning was not recorded for this evaluation."}
                   </p>
                 </div>
               ) : null}

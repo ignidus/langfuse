@@ -166,6 +166,73 @@ describe("createProductionEvalExecutionDeps", () => {
     expect(result).toEqual({ score: 0.8, reasoning: "Good response" });
   });
 
+  it("re-asks once when the model returns a placeholder explanation", async () => {
+    mockGenerateLLMText
+      .mockResolvedValueOnce({
+        output: { score: 0, scoreExplanation: "placeholder" },
+      })
+      .mockResolvedValueOnce({
+        output: { score: 0.7, scoreExplanation: "Real explanation" },
+      });
+    const deps = createProductionEvalExecutionDeps();
+
+    const result = await deps.callLLM({
+      messages: [{ role: "user", type: "user", content: "Judge this answer" }],
+      modelConfig: {
+        provider: "openai",
+        model: "gpt-4.1",
+        apiKey: { adapter: "openai", secretKey: "secret" },
+        adapter: "openai" as any,
+        modelParams: {},
+      },
+      structuredOutputSchema: z.object({
+        reasoning: z.string(),
+        score: z.number(),
+      }),
+      traceSinkParams: {
+        targetProjectId: "project-123",
+        traceId: "trace-123",
+        traceName: "Judge trace",
+        environment: "langfuse-llm-as-a-judge",
+        metadata: {},
+      },
+    });
+
+    expect(mockGenerateLLMText).toHaveBeenCalledTimes(2);
+    expect(result).toEqual({ score: 0.7, reasoning: "Real explanation" });
+  });
+
+  it("does not re-ask when the explanation is real", async () => {
+    mockGenerateLLMText.mockResolvedValue({
+      output: { score: 0.8, scoreExplanation: "Good response" },
+    });
+    const deps = createProductionEvalExecutionDeps();
+
+    await deps.callLLM({
+      messages: [{ role: "user", type: "user", content: "Judge this answer" }],
+      modelConfig: {
+        provider: "openai",
+        model: "gpt-4.1",
+        apiKey: { adapter: "openai", secretKey: "secret" },
+        adapter: "openai" as any,
+        modelParams: {},
+      },
+      structuredOutputSchema: z.object({
+        reasoning: z.string(),
+        score: z.number(),
+      }),
+      traceSinkParams: {
+        targetProjectId: "project-123",
+        traceId: "trace-123",
+        traceName: "Judge trace",
+        environment: "langfuse-llm-as-a-judge",
+        metadata: {},
+      },
+    });
+
+    expect(mockGenerateLLMText).toHaveBeenCalledTimes(1);
+  });
+
   it("records llmaj export volume using the schema's JSON Schema form", async () => {
     const deps = createProductionEvalExecutionDeps();
 
