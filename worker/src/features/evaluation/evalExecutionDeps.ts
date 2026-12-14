@@ -29,6 +29,14 @@ type StructuredOutputSchema = z.ZodObject<{
 const MODEL_FACING_OUTPUT_SCHEMA_DESCRIPTION =
   'Return only top-level "score" and "scoreExplanation". Put other requested fields inside "scoreExplanation".';
 
+const STUB_EXPLANATION_RETRY_MESSAGE =
+  'Your previous answer left "scoreExplanation" empty or as a placeholder. Answer again. Put your complete answer, including any requested JSON, in "scoreExplanation" as a single text string, and return the "score" as before.';
+
+const isStubExplanation = (value: unknown): boolean =>
+  typeof value !== "string" ||
+  value.trim() === "" ||
+  value.trim().toLowerCase() === "placeholder";
+
 /**
  * Result of fetching model configuration.
  */
@@ -272,22 +280,35 @@ export function createProductionEvalExecutionDeps(): EvalExecutionDeps {
           "utf8",
         );
 
-      const result = await generateLLMText({
-        ...llmParams,
-        messages: providerMessages,
-        traceInput: traceMessages,
-        output: createLLMOutput(modelFacingStructuredOutputSchema),
-        maxRetries: 1,
-        trace: {
-          targetProjectId: params.traceSinkParams.targetProjectId,
-          traceId: params.traceSinkParams.traceId,
-          traceName: params.traceSinkParams.traceName,
-          environment: params.traceSinkParams.environment,
-          metadata: params.traceSinkParams.metadata,
-          evaluationContext: params.traceSinkParams.evaluationContext,
-          eventsWriter: createInternalEventsWriter(),
-        },
-      });
+      const generate = (messages: typeof providerMessages) =>
+        generateLLMText({
+          ...llmParams,
+          messages,
+          traceInput: traceMessages,
+          output: createLLMOutput(modelFacingStructuredOutputSchema),
+          maxRetries: 1,
+          trace: {
+            targetProjectId: params.traceSinkParams.targetProjectId,
+            traceId: params.traceSinkParams.traceId,
+            traceName: params.traceSinkParams.traceName,
+            environment: params.traceSinkParams.environment,
+            metadata: params.traceSinkParams.metadata,
+            evaluationContext: params.traceSinkParams.evaluationContext,
+            eventsWriter: createInternalEventsWriter(),
+          },
+        });
+
+      let result = await generate(providerMessages);
+
+      // Some live runs return an empty or literal "placeholder" explanation
+      // instead of the requested answer. Ask once more, with a corrective
+      // instruction, before the stub is saved or rejected downstream.
+      if (isStubExplanation(result.output.scoreExplanation)) {
+        result = await generate([
+          ...providerMessages,
+          { role: "user" as const, content: STUB_EXPLANATION_RETRY_MESSAGE },
+        ]);
+      }
 
       // Record only after a successful send, like the other integrations.
       recordExportVolume({

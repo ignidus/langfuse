@@ -1323,6 +1323,13 @@ export const scoresRouter = createTRPCRouter({
       const workatoJobId =
         String((trace.metadata as Record<string, unknown> | null)?.workato_job_id ?? "") || null;
 
+      const fieldValue = (value: unknown) =>
+        typeof value === "string" ||
+        typeof value === "number" ||
+        typeof value === "boolean"
+          ? String(value)
+          : null;
+
       // Transform scores to table format
       const tableData = scores
         .filter((score) => score.name.startsWith("ah_field_"))
@@ -1344,9 +1351,8 @@ export const scoresRouter = createTRPCRouter({
             workatoJobId: workatoJobId,
             field: fieldName || score.name,
             category,
-            workatoValue: (metadata?.workato_value as string | null) || null,
-            originalPdfValue:
-              (metadata?.original_pdf_value as string | null) || null,
+            workatoValue: fieldValue(metadata?.workato_value),
+            originalPdfValue: fieldValue(metadata?.original_pdf_value),
             result: score.stringValue || "unknown",
             evaluatorReason: score.comment || null,
             timestamp: String(score.timestamp),
@@ -1369,28 +1375,34 @@ export const scoresRouter = createTRPCRouter({
         excludeMetadata: true,
       });
 
-      const toCategoryReview = (scoreNames: string | readonly string[]) => {
+      const toCategoryReview = async (
+        scoreNames: string | readonly string[],
+      ) => {
         const score = getLatestEvaluationScore(scores, scoreNames);
         return score
           ? {
               scoreId: score.id,
               verdict: score.stringValue,
-              reasoning: score.comment,
+              ...(await getEvaluationExecutionReasoning(score)),
               timestamp: String(score.timestamp),
             }
           : null;
       };
 
+      const [
+        identityContact,
+        coverageClaimsDocuments,
+        operationsClassStaffing,
+      ] = await Promise.all([
+        toCategoryReview(FIELD_CATEGORY_EVALUATOR_NAMES.identity_contact),
+        toCategoryReview(FIELD_CATEGORY_EVALUATOR_NAMES.coverage_claims_documents),
+        toCategoryReview(FIELD_CATEGORY_EVALUATOR_NAMES.operations_class_staffing),
+      ]);
+
       return {
-        identity_contact: toCategoryReview(
-          FIELD_CATEGORY_EVALUATOR_NAMES.identity_contact,
-        ),
-        coverage_claims_documents: toCategoryReview(
-          FIELD_CATEGORY_EVALUATOR_NAMES.coverage_claims_documents,
-        ),
-        operations_class_staffing: toCategoryReview(
-          FIELD_CATEGORY_EVALUATOR_NAMES.operations_class_staffing,
-        ),
+        identity_contact: identityContact,
+        coverage_claims_documents: coverageClaimsDocuments,
+        operations_class_staffing: operationsClassStaffing,
       };
     }),
   aiSummaryReview: protectedProjectProcedure
@@ -1416,10 +1428,13 @@ export const scoresRouter = createTRPCRouter({
         executionTraceId: latestScore.executionTraceId,
       });
 
+      const reasoningResult =
+        await getEvaluationExecutionReasoning(latestScore);
+
       return {
         scoreId: latestScore.id,
         score: latestScore.value,
-        reasoning: latestScore.comment ?? null,
+        ...reasoningResult,
         timestamp: String(latestScore.timestamp),
         ...metrics,
       };
